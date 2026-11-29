@@ -3,7 +3,9 @@ package com.maxrave.data.download
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.mediaservice.handler.DownloadBatch
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
+import com.maxrave.domain.mediaservice.handler.DownloadTransfer
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
@@ -35,6 +37,7 @@ import platform.UIKit.UIBackgroundTaskIdentifier
 import platform.UIKit.UIBackgroundTaskInvalid
 import kotlinx.coroutines.currentCoroutineContext
 import kotlin.math.min
+import kotlin.time.TimeSource
 
 private const val TAG = "IosDownloadHandler"
 
@@ -80,6 +83,12 @@ internal class IosDownloadHandler(
 
     private val _downloadTask = MutableStateFlow<Map<String, Int>>(emptyMap())
     override val downloadTask: StateFlow<Map<String, Int>> get() = _downloadTask
+
+    private val _transfers = MutableStateFlow<Map<String, DownloadTransfer>>(emptyMap())
+    override val transfers: StateFlow<Map<String, DownloadTransfer>> get() = _transfers
+
+    private val _batch = MutableStateFlow(DownloadBatch())
+    override val batch: StateFlow<DownloadBatch> get() = _batch
 
     /** Running or queued downloads, by videoId. Replaced whole, so updates are atomic. */
     private val jobs = MutableStateFlow<Map<String, Job>>(emptyMap())
@@ -150,7 +159,11 @@ internal class IosDownloadHandler(
             scope.launch(start = CoroutineStart.LAZY) {
                 try {
                     slots.withPermit { runDownload(song, thumbnail) }
+                } catch (e: CancellationException) {
+                    _batch.update { it.copy(total = maxOf(it.done + it.failed, it.total - 1)) }
+                    throw e
                 } finally {
+                    _transfers.update { it - videoId }
                     jobs.update { it - videoId }
                     updateBackgroundTask()
                 }
@@ -169,6 +182,9 @@ internal class IosDownloadHandler(
             job.cancel()
             return
         }
+        // A new run starts when nothing else is queued; otherwise this song joins the running one.
+        _batch.update { if (jobs.value.size == 1) DownloadBatch(total = 1) else it.copy(total = it.total + 1) }
+        _transfers.update { it + (videoId to DownloadTransfer(videoId, song.title)) }
         songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADING)
         publish(videoId, DownloadState.STATE_DOWNLOADING)
         updateBackgroundTask()
@@ -187,12 +203,15 @@ internal class IosDownloadHandler(
             currentCoroutineContext().ensureActive()
             songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADED)
             publish(videoId, DownloadState.STATE_DOWNLOADED)
+            val bytes = IosDownloadFiles.sizeOf(IosDownloadFiles.finalPath(videoId))
+            _batch.update { it.copy(done = it.done + 1, doneBytes = it.doneBytes + bytes) }
             Logger.i(TAG, "$videoId downloaded (${IosDownloadFiles.sizeOf(IosDownloadFiles.finalPath(videoId))} bytes)")
         } catch (e: CancellationException) {
             // removeDownload / removeAllDownloads own the files and the state from here.
             throw e
         } catch (e: Exception) {
             Logger.e(TAG, "$videoId download failed: ${e.message}")
+            _batch.update { it.copy(failed = it.failed + 1) }
             // The part file stays: the next attempt in this run resumes from it. It is cleared on
             // the next launch unless the song is queued again by then.
             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
@@ -243,6 +262,18 @@ internal class IosDownloadHandler(
         }
         IosDownloadFiles.writePartExpectedLength(videoId, total)
         if (offset > 0) Logger.i(TAG, "$videoId resuming at $offset of $total bytes")
+        var speedMark = TimeSource.Monotonic.markNow()
+        var speedFrom = offset
+        var speed = 0L
+        val totalBytes: Long = total
+        fun report() {
+            val t = totalBytes
+            _transfers.update { map ->
+                val cur = map[videoId] ?: DownloadTransfer(videoId, song.title)
+                map + (videoId to cur.copy(bytesDone = offset, bytesTotal = t, bytesPerSecond = speed, waiting = false))
+            }
+        }
+        report()
 
         var lastLoggedTenth = -1L
         while (offset < total) {
@@ -265,6 +296,15 @@ internal class IosDownloadHandler(
                 IosDownloadFiles.append(part, body)
                 offset += body.size
             }
+            val elapsed = speedMark.elapsedNow().inWholeMilliseconds
+            if (elapsed >= 500) {
+                // Smoothed so the number does not jump about with every batch of chunks.
+                val now = (offset - speedFrom) * 1000 / elapsed
+                speed = if (speed == 0L) now else (speed * 2 + now) / 3
+                speedMark = TimeSource.Monotonic.markNow()
+                speedFrom = offset
+            }
+            report()
             val tenth = offset * 10 / total
             if (tenth != lastLoggedTenth) {
                 lastLoggedTenth = tenth

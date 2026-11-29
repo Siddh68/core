@@ -112,6 +112,12 @@ interface NativePlayerEngine {
      */
     fun nativePlayer(handle: Int): Any?
 
+    /**
+     * 8D audio: the music slowly circles the listener's head (bass stays centred). Applies to
+     * every audio handle, now and later, fading in and out smoothly. Any thread.
+     */
+    fun setSpatialAudio(enabled: Boolean)
+
     /** One listener; a second call replaces the first. Events arrive on the main thread. */
     fun setListener(listener: NativePlayerEngineListener)
 

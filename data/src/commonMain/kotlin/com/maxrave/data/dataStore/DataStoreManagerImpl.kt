@@ -1549,6 +1549,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val spatialAudio: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[SPATIAL_AUDIO] ?: FALSE
+        }
+
+    override suspend fun setSpatialAudio(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[SPATIAL_AUDIO] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
     override val djSkipTransitions: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[DJ_SKIP_TRANSITIONS] ?: TRUE
@@ -1966,6 +1979,7 @@ internal class DataStoreManagerImpl(
         val DJ_INTENSITY = stringPreferencesKey("dj_intensity")
         val DJ_SKIP_TRANSITIONS = stringPreferencesKey("dj_skip_transitions")
         val DJ_STYLE = stringPreferencesKey("dj_style")
+        val SPATIAL_AUDIO = stringPreferencesKey("spatial_audio_8d")
         val AUTO_DOWNLOAD_LIKED_SONGS = stringPreferencesKey("auto_download_liked_songs")
         val SMART_DOWNLOADS_ENABLED = stringPreferencesKey("smart_downloads_enabled")
         val SMART_DOWNLOADS_COUNT = intPreferencesKey("smart_downloads_count")

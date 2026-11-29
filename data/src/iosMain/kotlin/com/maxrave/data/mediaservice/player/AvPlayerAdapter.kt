@@ -3822,6 +3822,13 @@ class AvPlayerAdapter(
         }
 
         coroutineScope.launch {
+            dataStoreManager.spatialAudio.collect { enabled ->
+                engine.setSpatialAudio(enabled == DataStoreManager.TRUE)
+                Logger.d(TAG, "8D audio: $enabled")
+            }
+        }
+
+        coroutineScope.launch {
             dataStoreManager.djSmartOrder.collect { enabled ->
                 djSmartOrderEnabled = (enabled == DataStoreManager.TRUE)
                 Logger.d(TAG, "DJ smart order enabled: $djSmartOrderEnabled")

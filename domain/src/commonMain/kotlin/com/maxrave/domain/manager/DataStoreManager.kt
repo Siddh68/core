@@ -492,6 +492,11 @@ interface DataStoreManager {
      */
     val djStyle: Flow<String>
 
+    /** iOS 8D audio (TRUE / FALSE, off by default): the music circles the listener's head. */
+    val spatialAudio: Flow<String>
+
+    suspend fun setSpatialAudio(enabled: Boolean)
+
     suspend fun setDjStyle(style: String)
 
     /** With DJ mode on, pressing Next mixes into the next track in 2-4 s instead of cutting. On by default. */
