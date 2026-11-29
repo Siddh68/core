@@ -2,7 +2,6 @@ package com.maxrave.domain.mediaservice.djmix
 
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -30,10 +29,10 @@ data class DjTransitionOptions(
      * that allows it) instead of 8 beats + the blend before A's music end.
      */
     val skipAtSec: Double? = null,
-    /** Blend length in beats at the common tempo for matched tempos (default 32). */
+    /** Which transition to play; tempos too far apart always get [DjStyle.ECHO]. */
+    val style: DjStyle = DjStyle.BLEND,
+    /** Override of the style's own length in beats at the common tempo (tests). */
     val blendBeats: Int? = null,
-    /** Length of the breakdown blend (djmix6) used when the tempos cannot be matched. */
-    val unmatchedSecs: Double = 20.0,
     /** Largest tempo bend per song (djmix3.MAX_BEND). */
     val maxBend: Double = 0.085,
     /** Let A move up to one semitone toward a key compatible with B's. */
@@ -46,6 +45,7 @@ data class DjTransitionOptions(
 /** Every decision of a transition, from the two analyses alone (no audio needed). */
 data class DjTransitionPlan(
     val matched: Boolean,
+    val style: DjStyle,
     val tempoA: Double,
     /** B's tempo folded by half/double toward A's. */
     val tempoB: Double,
@@ -91,18 +91,17 @@ class RenderedTransition(
 )
 
 /**
- * Port of djmix5 (the approved "stems + echo out" DJ transition):
- * - both songs loudness-matched; tempos meet in the geometric middle (each bends at most 8.5 %),
- *   A gliding there over the 8 beats before the blend, B playing at the common tempo through the
- *   blend and gliding back to its own over 8 beats after; A may shift a semitone toward B's key;
- * - B's first beat (moved later so B reaches its first full-strength part around beat 26) locks
- *   onto the A beat nearest the blend start;
- * - both blend windows split into harmonic/percussive (median-filter HPSS) and three bands;
- *   B's drums rise over beats 0-16, the bass swaps at 16-17, A's drums leave over 17-24, A's
- *   melody goes into a 3/4-beat echo (send 19-21, cut 24-25) while its dry signal fades 21-25,
- *   B's melody comes in 22-26;
- * - tempos too far apart (no bend possible): djmix6's breakdown blend instead, see [blendUnmatched];
- * - the level rides a line from A's level before to B's after.
+ * Pre-renders one DJ transition from A into B as a short PCM segment the player switches to:
+ * - tempos meet in the geometric middle (each bends at most 8.5 %), A gliding there over the 8
+ *   beats before the mix, B playing at the common tempo through it and gliding back after; A may
+ *   shift a semitone toward B's key;
+ * - B's drop (the last beat of the mixed part) is placed on B's first full-strength part, and B's
+ *   beat grid locks onto A's;
+ * - inside the mixed part both songs are split into harmonic/percussive (median-filter HPSS) and
+ *   three bands, and the chosen [DjStyle]'s schedule sets each stem's level per sample;
+ * - A's last beats go into a tempo-synced ping-pong echo that may ring on past the drop;
+ * - the level rides a line from A's level before to B's after, then a look-ahead peak limiter.
+ * Tempos too far apart to beat-match always use [DjStyle.ECHO], which needs no alignment.
  */
 object DjTransitionRenderer {
     private const val SR = DjDsp.SAMPLE_RATE
@@ -113,8 +112,8 @@ object DjTransitionRenderer {
     /** Unmatched: untouched A in the segment before the blend starts. */
     private const val UNMATCHED_LEAD_SEC = 2.0
 
-    /** Unmatched: identity switch to B, in seconds of a 20 s blend (scaled with it). */
-    private const val UNMATCHED_IDENTITY_SEC = 8.0
+    /** How long A's echo may ring on into B after the drop, in beats. */
+    private const val ECHO_TAIL_BEATS = 6
 
     fun plan(
         a: DjTrackAnalysis,
@@ -132,11 +131,12 @@ object DjTransitionRenderer {
             rb = 1.0
             common = ta
         }
+        val style = if (matched) options.style else DjStyle.ECHO
         val semis = if (matched && options.keyShift) KeyDetector.keyShift(a.keyTonic, a.keyMinor, b.keyTonic, b.keyMinor) else 0
         val beat = 60 / common
-        val blend = if (matched) (options.blendBeats ?: 32) * beat else options.unmatchedSecs
-        val blendBeats = if (matched) options.blendBeats ?: 32 else (blend / beat).roundToInt()
-        // Untouched A before the blend: A's 8-beat tempo glide, or a short lead-in when unmatched.
+        val blendBeats = options.blendBeats ?: style.beats
+        val blend = blendBeats * beat
+        // Untouched A before the mix: A's 8-beat tempo glide, or a short lead-in when unmatched.
         val glideA = if (matched) 8 * 60 / ta else UNMATCHED_LEAD_SEC
 
         val beatsA = a.beats
@@ -153,31 +153,25 @@ object DjTransitionRenderer {
         val overStart = exitT - blend * ra
         val bendStart = max(0.0, overStart - glideA)
 
+        // B's drop comes on the last beat of the mixed part: put it on B's first full-strength part.
         val beatsB = b.beats
         val fs = b.firstSoundSec
         val full = b.fullStrengthSec
-        var b0: Double
-        if (matched) {
-            b0 = beatsB.firstOrNull { it >= fs } ?: fs
-            if (full != null && beatsB.isNotEmpty()) {
-                val want = full - 26 * beat * rb
-                beatsB.lastOrNull { it >= b0 && it <= max(b0, want) }?.let { b0 = it }
-            }
-        } else {
-            // djmix6: the end of B's intro plays under A, so B reaches full strength as the blend ends.
-            val want = max(fs, (full ?: 0.0) - blend * 0.85)
-            b0 = beatsB.firstOrNull { it >= want - 0.3 } ?: want
+        var b0 = beatsB.firstOrNull { it >= fs } ?: fs
+        if (full != null && beatsB.isNotEmpty()) {
+            val want = full - blend * rb
+            beatsB.lastOrNull { it >= b0 && it <= max(b0, want) }?.let { b0 = it }
         }
         val aStart = (bendStart * SR).roundToInt()
         val aExit = (exitT * SR).toInt()
         val bStart = (b0 * SR).toInt()
         val n = (blend * SR).toInt()
-        val bNeedSec = if (matched) (blend + 2 * beat) * rb + 8 * 60 / tb + 7.0 else blend + 7.0
-        // Matched: B's melody is in by beat 24 of 32. Unmatched: at 8 s (of 20) B's melody is near
-        // full, just before A's starts washing out.
-        val identity = if (matched) n * 24 / blendBeats else (UNMATCHED_IDENTITY_SEC * blend / 20.0 * SR).toInt()
+        // The mix, B's glide back, and room for A's echo ringing on after the drop.
+        val bNeedSec = (blend + (2 + ECHO_TAIL_BEATS) * beat) * rb + 8 * 60 / tb + 7.0
+        val identity = (n * style.identityAt).toInt()
         return DjTransitionPlan(
             matched = matched,
+            style = style,
             tempoA = ta,
             tempoB = tb,
             commonTempo = common,
@@ -340,7 +334,7 @@ object DjTransitionRenderer {
                 FloatArray(n) { bAt(0, it - lead) },
                 FloatArray(n) { bAt(1, it - lead) },
             )
-        val mix = if (plan.matched) blend(aBlend, bBlend, plan) else blendUnmatched(aBlend, bBlend, plan, options.unmatchedSecs)
+        val (mix, echoTail) = mixStyle(aBlend, bBlend, plan)
 
         // Ride the level from A's 4 s before the blend to B's 4 s after it.
         var energyA = 0.0
@@ -362,10 +356,11 @@ object DjTransitionRenderer {
         val targetB = DjDsp.toDb(energyB / (2.0 * 4 * SR))
         DjDsp.ride(mix, targetA, targetB)
 
-        // --- Assemble: A's glide, the blend, B until its stretch is back in phase with B.
+        // --- Assemble: A's glide, the mix, then B until its stretch is back in phase with B and
+        // A's echo has rung out.
         val splice = if (stretchB) max(identityFrom, restFrom) else restFrom
         val fade = if (stretchB) SPLICE else 0
-        val tailLen = splice - restFrom + fade
+        val tailLen = max(splice - restFrom + fade, echoTail.frames)
         val total = overW + n + tailLen
         val outL = FloatArray(total)
         val outR = FloatArray(total)
@@ -377,19 +372,23 @@ object DjTransitionRenderer {
             val o = restFrom + j
             var l = bAt(0, o)
             var r = bAt(1, o)
-            if (o >= splice) {
-                val w = DjDsp.fadeIn(o - splice, fade)
+            if (fade > 0 && o >= splice) {
+                val w = if (o - splice >= fade) 1f else DjDsp.fadeIn(o - splice, fade)
                 val i = o + identityOffset
                 val rl = if (i in 0 until bw.frames) bw.left[i] else 0f
                 val rr = if (i in 0 until bw.frames) bw.right[i] else 0f
                 l = l * (1 - w) + rl * w
                 r = r * (1 - w) + rr * w
             }
+            if (j < echoTail.frames) {
+                l += echoTail.left[j]
+                r += echoTail.right[j]
+            }
             outL[overW + n + j] = l
             outR[overW + n + j] = r
         }
         val out = StereoPcm(outL, outR)
-        val bResume = plan.bWindowFrom + splice + fade + identityOffset
+        val bResume = plan.bWindowFrom + restFrom + tailLen + identityOffset
 
         if (options.levelMode == DjLevelMode.RAW_CONTINUOUS) {
             val dbA = -DjDsp.toDb(gA * gA)
@@ -405,9 +404,9 @@ object DjTransitionRenderer {
 
         val how =
             if (plan.matched) {
-                "both meet at ${fmt(plan.commonTempo)} bpm (A x${fmt(plan.rateA, 3)}, B x${fmt(plan.rateB, 3)})"
+                "${plan.style}; both meet at ${fmt(plan.commonTempo)} bpm (A x${fmt(plan.rateA, 3)}, B x${fmt(plan.rateB, 3)})"
             } else {
-                "tempo gap too big, breakdown blend"
+                "${plan.style}; tempo gap too big to beat-match"
             }
         val summary =
             "A ${fmt(plan.tempoA)} bpm ${aAnalysis.keyName} -> B ${fmt(bAnalysis.bpm)} bpm ${bAnalysis.keyName}; $how; " +
@@ -428,136 +427,258 @@ object DjTransitionRenderer {
         )
     }
 
-    /** djmix5's stem schedule over the blend windows (both [n] long, loudness-matched). */
-    private fun blend(
+    /**
+     * Per-sample levels of each stem of one song through the mixed part: low / mid / high band,
+     * each split harmonic (H) / percussive (P). Null = that stem is silent.
+     */
+    private class StemGains(
+        var lowH: FloatArray? = null,
+        var lowP: FloatArray? = null,
+        var midH: FloatArray? = null,
+        var midP: FloatArray? = null,
+        var highH: FloatArray? = null,
+        var highP: FloatArray? = null,
+    )
+
+    /**
+     * The chosen style's schedule over the two mix windows (both [n] long, loudness-matched, B's
+     * beats on A's). Returns the mixed part and A's echo past its end (to be added onto B's start).
+     * Every schedule ends with A silent and B's stems at 1, so B carries on seamlessly after it.
+     * Beat positions below are beats from the start of the mixed part.
+     */
+    private fun mixStyle(
         a: StereoPcm,
         b: StereoPcm,
         plan: DjTransitionPlan,
-    ): StereoPcm {
+    ): Pair<StereoPcm, StereoPcm> {
         val m = a.frames
-        val beatS = (plan.beatSec * SR).toInt()
+        val beatS = plan.beatSec * SR
+        val last = (plan.blendBeats).toDouble()
 
-        fun ramp(
-            b0: Double,
-            b1: Double,
-            sine: Boolean = true,
-        ) = DjDsp.ramp(m, beatS, b0, b1, sine)
+        // smoothstep from 0 at beat x0 to 1 at beat x1
+        fun s(
+            x: Double,
+            x0: Double,
+            x1: Double,
+        ): Double = DjDsp.smoothstep((x - x0) / max(1e-6, x1 - x0))
 
-        val bDrums = ramp(0.0, 16.0)
-        val bassB = ramp(16.0, 17.0)
-        val aDry = cosOf(ramp(21.0, 25.0, false))
-        val up = ramp(19.0, 21.0, false)
-        val cut = ramp(24.0, 25.0, false)
-        val aSend = FloatArray(m) { up[it] * (1 - cut[it]) }
-        val aDrums = cosOf(ramp(17.0, 24.0, false))
-        val bMel = ramp(22.0, 26.0)
-        val bassA = FloatArray(m) { sqrt(max(0f, 1 - bassB[it] * bassB[it])) }
-        val gALow = FloatArray(m) { bassA[it] * aDrums[it] }
-        val gBLowDrums = FloatArray(m) { bassB[it] * max(bDrums[it], bMel[it]) }
-        val gBLowMel = FloatArray(m) { bassB[it] * bMel[it] }
+        fun curve(f: (Double) -> Double): FloatArray = FloatArray(m) { f(it / beatS).toFloat() }
+
+        fun box(
+            x0: Double,
+            x1: Double,
+            level: Double,
+        ): FloatArray = curve { x -> if (x >= x0 && x < x1) level else 0.0 }
+
+        val ga = StemGains()
+        val gb = StemGains()
+        var aSource = a
+        var send: FloatArray // echo send level per sample (applied to A's mid + high)
+        var sendHarmonicOnly = false
+        var feedback = 0.5
+        var taps = 6
+
+        when (plan.style) {
+            DjStyle.BLEND -> {
+                // B in without its bass over 16 beats, clearly audible; bass swap on beat 16;
+                // A's mids leave over beats 16-32 and its highs over 24-32; A's last beat echoes.
+                val swap = curve { x -> s(x, 16.0, 16.05) }
+                val bTop = curve { x -> 0.85 * s(x, 0.0, 16.0) + 0.15 * s(x, 16.0, 16.05) }
+                gb.midH = bTop; gb.midP = bTop; gb.highH = bTop; gb.highP = bTop
+                gb.lowH = swap; gb.lowP = swap
+                val aLow = curve { x -> 1 - s(x, 16.0, 16.05) }
+                val aMid = curve { x -> 1 - s(x, 16.0, last) }
+                val aHigh = curve { x -> 1 - s(x, last - 8, last) }
+                ga.lowH = aLow; ga.lowP = aLow; ga.midH = aMid; ga.midP = aMid; ga.highH = aHigh; ga.highP = aHigh
+                send = box(last - 1, last, 0.8)
+            }
+            DjStyle.ROLL -> {
+                // 0-8 B's drums rise; 8-16 A's bar at beat 8 loops 2, 1, 1/2, 1/4 beats while its
+                // bass leaves and its mids thin; 16-24 A comes back for real; 24-32 B's music rises
+                // on top while A's mids (then highs) are filtered away; A's last beat echoes.
+                aSource = rolled(a, beatS, 8.0)
+                val inRoll = { x: Double -> x >= 8.0 && x < 16.0 }
+                val aLow = curve { x -> if (inRoll(x)) 1 - s(x, 8.0, 12.0) else 1.0 }
+                val aMid = curve { x -> (if (inRoll(x)) 1 - 0.6 * s(x, 12.0, 16.0) else 1.0) * (1 - s(x, last - 8, last)) }
+                val aHigh = curve { x -> (if (inRoll(x)) 1.15 else 1.0) * (1 - s(x, last - 4, last)) }
+                ga.lowH = aLow; ga.lowP = aLow; ga.midH = aMid; ga.midP = aMid; ga.highH = aHigh; ga.highP = aHigh
+                val bDrums = { x: Double -> if (x < 16.0) 0.9 * s(x, 0.0, 8.0) else 0.6 * (1 - s(x, last - 8, last)) }
+                val bTop = { x: Double -> 0.85 * s(x, last - 8, last) }
+                gb.midP = curve { x -> bDrums(x) + bTop(x) }
+                gb.highP = gb.midP
+                gb.midH = curve(bTop)
+                gb.highH = gb.midH
+                send = box(last - 1, last, 0.8)
+            }
+            DjStyle.BREAK -> {
+                // B's drums creep in under A; for the last 6 beats A's bass and drums are gone and
+                // only its melody sings on; B lands in full on the downbeat, A's melody echoes away.
+                val brk = last - 6
+                val aRhythm = curve { x -> 1 - s(x, brk - 0.5, brk) }
+                ga.lowH = aRhythm; ga.lowP = aRhythm; ga.midP = aRhythm; ga.highP = aRhythm
+                val aMel = curve { x -> 1 - s(x, last - 0.5, last) }
+                ga.midH = aMel; ga.highH = aMel
+                val bDrums = curve { x -> 0.6 * s(x, 0.0, brk) }
+                gb.midP = bDrums; gb.highP = bDrums
+                send = box(last - 1, last, 0.9)
+                sendHarmonicOnly = true
+            }
+            DjStyle.ECHO -> {
+                // A plays right up to the downbeat; its last 2 beats go into a long echo.
+                val aAll = curve { x -> 1 - s(x, last - 0.25, last) }
+                ga.lowH = aAll; ga.lowP = aAll; ga.midH = aAll; ga.midP = aAll; ga.highH = aAll; ga.highP = aAll
+                send = box(last - 2, last, 1.0)
+                feedback = 0.55
+                taps = 8
+            }
+            DjStyle.FILTER -> {
+                // A goes underwater (highs out over 8 beats, mids mostly out by the end) while B
+                // arrives thin: its highs first, then its mids; bass swap on the downbeat.
+                val aHigh = curve { x -> 1 - s(x, 0.0, 8.0) }
+                val aMid = curve { x -> 1 - 0.9 * s(x, 4.0, last) }
+                val aLow = curve { x -> 1 - s(x, last - 0.25, last) }
+                ga.lowH = aLow; ga.lowP = aLow; ga.midH = aMid; ga.midP = aMid; ga.highH = aHigh; ga.highP = aHigh
+                val bHigh = curve { x -> 0.9 * s(x, 0.0, 8.0) }
+                val bMid = curve { x -> 0.8 * s(x, 8.0, last) }
+                gb.highH = bHigh; gb.highP = bHigh; gb.midH = bMid; gb.midP = bMid
+                send = box(last - 1, last, 0.6)
+            }
+        }
 
         val stft = Stft(HPSS_FFT, HPSS_HOP)
         val (wl, wh) = DjDsp.bandMasks(HPSS_FFT, SR)
         val bins = stft.bins
-        val upper = FloatArray(bins) { 1 - wl[it] } // mid + high
-        val echoBand = FloatArray(bins) { 1 - 0.5f * wl[it] } // mid + high + half the low
-        val dark = FloatArray(bins) { 1 - 0.4f * wl[it] - wh[it] } // 0.6 low + mid
-        val delay = (0.75 * plan.beatSec * SR).toInt()
+        val wm = FloatArray(bins) { max(0f, 1 - wl[it] - wh[it]) }
+        val upper = FloatArray(bins) { 1 - wl[it] }
+        val tailLen = (ECHO_TAIL_BEATS * beatS).toInt()
 
         val outL = FloatArray(m)
         val outR = FloatArray(m)
+        val sendL = FloatArray(m)
+        val sendR = FloatArray(m)
         for (ch in 0..1) {
             val out = if (ch == 0) outL else outR
-            // A
-            val specA = stft.forward(a.channel(ch))
-            val maskA = Hpss.percussiveMask(specA)
-            stft.inverseInto(specA, m, out, band = wl, perc = maskA, harmonic = true, gain = bassA)
-            stft.inverseInto(specA, m, out, band = wl, perc = maskA, harmonic = false, gain = gALow)
-            stft.inverseInto(specA, m, out, band = upper, perc = maskA, harmonic = true, gain = aDry)
-            stft.inverseInto(specA, m, out, band = upper, perc = maskA, harmonic = false, gain = aDrums)
-            val send = stft.synthesize(specA, m, band = echoBand, perc = maskA, harmonic = true)
-            for (i in 0 until m) send[i] *= aSend[i]
-            val tail = DjDsp.echo(send, delay, 0.5, 8)
-            stft.inverseInto(stft.forward(tail), m, out, band = dark)
-            // B
-            val specB = stft.forward(b.channel(ch))
-            val maskB = Hpss.percussiveMask(specB)
-            stft.inverseInto(specB, m, out, band = upper, perc = maskB, harmonic = false, gain = bDrums)
-            stft.inverseInto(specB, m, out, band = wl, perc = maskB, harmonic = false, gain = gBLowDrums)
-            stft.inverseInto(specB, m, out, band = wl, perc = maskB, harmonic = true, gain = gBLowMel)
-            stft.inverseInto(specB, m, out, band = upper, perc = maskB, harmonic = true, gain = bMel)
+            for ((pcm, g) in listOf(aSource to ga, b to gb)) {
+                val spec = stft.forward(pcm.channel(ch))
+                val mask = Hpss.percussiveMask(spec)
+                g.lowH?.let { stft.inverseInto(spec, m, out, band = wl, perc = mask, harmonic = true, gain = it) }
+                g.lowP?.let { stft.inverseInto(spec, m, out, band = wl, perc = mask, harmonic = false, gain = it) }
+                g.midH?.let { stft.inverseInto(spec, m, out, band = wm, perc = mask, harmonic = true, gain = it) }
+                g.midP?.let { stft.inverseInto(spec, m, out, band = wm, perc = mask, harmonic = false, gain = it) }
+                g.highH?.let { stft.inverseInto(spec, m, out, band = wh, perc = mask, harmonic = true, gain = it) }
+                g.highP?.let { stft.inverseInto(spec, m, out, band = wh, perc = mask, harmonic = false, gain = it) }
+                if (pcm === aSource) {
+                    val sendOut = if (ch == 0) sendL else sendR
+                    val band = if (plan.style == DjStyle.FILTER) wm else upper
+                    if (sendHarmonicOnly) {
+                        stft.inverseInto(spec, m, sendOut, band = band, perc = mask, harmonic = true, gain = send)
+                    } else {
+                        stft.inverseInto(spec, m, sendOut, band = band, gain = send)
+                    }
+                }
+            }
         }
-        return StereoPcm(outL, outR)
+        val echo = pingPongEcho(sendL, sendR, (0.75 * beatS).toInt(), feedback, taps, m + tailLen)
+        for (i in 0 until m) {
+            outL[i] += echo.left[i]
+            outR[i] += echo.right[i]
+        }
+        return StereoPcm(outL, outR) to echo.slice(m, m + tailLen)
     }
 
     /**
-     * djmix6's breakdown blend for tempos too far apart to beat-match (times in seconds of a 20 s
-     * blend, scaled by S = [secs] / 20; ramps are smoothstep-then-sine, "out" is cos of that):
-     * A's drums out 0-4, A's bass out 5-10, B's melody/intro in 1.5-12, A's melody out 9-17 into a
-     * 3/4-beat echo (send in 8-10, off 16-17; feedback 0.55, 10 repeats, darkened: half the low,
-     * 0.9 of the mids, no highs), B's bass in 9-13 (times B's melody gain), B's drums in 13-17.5
-     * (their low band also times B's bass). Only one song's drums ever play.
+     * [a] with its 8 beats from beat [from] replaced by the DJ roll: the bar starting at [from]
+     * replayed as 2 + 2 beats, 1 + 1, 1/2 + 1/2, then four 1/4-beat repeats, 4 ms edges each.
      */
-    private fun blendUnmatched(
+    private fun rolled(
         a: StereoPcm,
-        b: StereoPcm,
-        plan: DjTransitionPlan,
-        secs: Double,
+        beatS: Double,
+        from: Double,
     ): StereoPcm {
-        val m = a.frames
-        val sc = secs / 20.0
+        val l = a.left.copyOf()
+        val r = a.right.copyOf()
+        val src0 = (from * beatS).roundToInt()
+        val edge = SR / 250
+        var dst = from
+        for ((len, reps) in listOf(2.0 to 2, 1.0 to 2, 0.5 to 2, 0.25 to 4)) {
+            repeat(reps) {
+                val d0 = (dst * beatS).roundToInt()
+                val count = (len * beatS).roundToInt()
+                for (k in 0 until count) {
+                    val di = d0 + k
+                    val si = src0 + k
+                    if (di !in 0 until a.frames || si !in 0 until a.frames) continue
+                    val w = min(1f, min(k, count - 1 - k).toFloat() / edge)
+                    l[di] = a.left[si] * w
+                    r[di] = a.right[si] * w
+                }
+                dst += len
+            }
+        }
+        return StereoPcm(l, r, a.sampleRate)
+    }
 
-        // In seconds (one "beat" of DjDsp.ramp = one second here).
-        fun ramp(
-            t0: Double,
-            t1: Double,
-        ) = DjDsp.ramp(m, SR, t0 * sc, t1 * sc, true)
-
-        val aDrums = cosOf(ramp(0.0, 4.0))
-        val aBass = cosOf(ramp(5.0, 10.0))
-        val bMel = ramp(1.5, 12.0)
-        val aMel = cosOf(ramp(9.0, 17.0))
-        val sendUp = ramp(8.0, 10.0)
-        val sendOff = ramp(16.0, 17.0)
-        val aSend = FloatArray(m) { sendUp[it] * (1 - sendOff[it]) }
-        val bBass = ramp(9.0, 13.0)
-        val bDrums = ramp(13.0, 17.5)
-        val gBLowMel = FloatArray(m) { bBass[it] * max(bMel[it], 0f) }
-        val gBLowDrums = FloatArray(m) { bDrums[it] * bBass[it] }
-
-        val stft = Stft(HPSS_FFT, HPSS_HOP)
-        val (wl, wh) = DjDsp.bandMasks(HPSS_FFT, SR)
-        val bins = stft.bins
-        val upper = FloatArray(bins) { 1 - wl[it] } // mid + high
-        val dark = FloatArray(bins) { 0.5f * wl[it] + 0.9f * (1 - wl[it] - wh[it]) } // half low + 0.9 mid
-        val delay = (0.75 * 60 / plan.tempoA * SR).toInt()
-
-        val outL = FloatArray(m)
-        val outR = FloatArray(m)
-        for (ch in 0..1) {
-            val out = if (ch == 0) outL else outR
-            // A
-            val specA = stft.forward(a.channel(ch))
-            val maskA = Hpss.percussiveMask(specA)
-            stft.inverseInto(specA, m, out, perc = maskA, harmonic = false, gain = aDrums)
-            stft.inverseInto(specA, m, out, band = wl, perc = maskA, harmonic = true, gain = aBass)
-            stft.inverseInto(specA, m, out, band = upper, perc = maskA, harmonic = true, gain = aMel)
-            val send = stft.synthesize(specA, m, band = upper, perc = maskA, harmonic = true)
-            for (i in 0 until m) send[i] *= aSend[i]
-            val tail = DjDsp.echo(send, delay, 0.55, 10)
-            stft.inverseInto(stft.forward(tail), m, out, band = dark)
-            // B
-            val specB = stft.forward(b.channel(ch))
-            val maskB = Hpss.percussiveMask(specB)
-            stft.inverseInto(specB, m, out, band = upper, perc = maskB, harmonic = true, gain = bMel)
-            stft.inverseInto(specB, m, out, band = wl, perc = maskB, harmonic = true, gain = gBLowMel)
-            stft.inverseInto(specB, m, out, band = upper, perc = maskB, harmonic = false, gain = bDrums)
-            stft.inverseInto(specB, m, out, band = wl, perc = maskB, harmonic = false, gain = gBLowDrums)
+    /**
+     * Tempo echo: [taps] repeats [delay] samples apart, each [feedback] times the last, every
+     * repeat bouncing to the other side and a little darker and thinner (one-pole filters),
+     * [length] samples long so it can ring on past the input.
+     */
+    private fun pingPongEcho(
+        inL: FloatArray,
+        inR: FloatArray,
+        delay: Int,
+        feedback: Double,
+        taps: Int,
+        length: Int,
+    ): StereoPcm {
+        val outL = FloatArray(length)
+        val outR = FloatArray(length)
+        var tapL = inL.copyOf()
+        var tapR = inR.copyOf()
+        for (k in 1..taps) {
+            val off = k * delay
+            if (off >= length) break
+            val cutoff = max(1500.0, 6000.0 - 700.0 * k)
+            tapL = lowPass(highPass(tapL, 400.0), cutoff)
+            tapR = lowPass(highPass(tapR, 400.0), cutoff)
+            val g = feedback.toFloat()
+            for (i in tapL.indices) {
+                tapL[i] *= g
+                tapR[i] *= g
+            }
+            // Odd repeats swap sides: left-right-left ping-pong.
+            val (toL, toR) = if (k % 2 == 1) tapR to tapL else tapL to tapR
+            for (i in toL.indices) {
+                val o = i + off
+                if (o >= length) break
+                outL[o] += toL[i]
+                outR[o] += toR[i]
+            }
         }
         return StereoPcm(outL, outR)
     }
 
-    private fun cosOf(p: FloatArray): FloatArray = FloatArray(p.size) { cos(p[it] * PI / 2).toFloat() }
+    private fun lowPass(
+        x: FloatArray,
+        hz: Double,
+    ): FloatArray {
+        val c = (1 - kotlin.math.exp(-2 * PI * hz / SR)).toFloat()
+        val y = FloatArray(x.size)
+        var s = 0f
+        for (i in x.indices) {
+            s += c * (x[i] - s)
+            y[i] = s
+        }
+        return y
+    }
+
+    private fun highPass(
+        x: FloatArray,
+        hz: Double,
+    ): FloatArray {
+        val lp = lowPass(x, hz)
+        return FloatArray(x.size) { x[it] - lp[it] }
+    }
 
     private fun sq(v: Float): Double = v.toDouble() * v
 

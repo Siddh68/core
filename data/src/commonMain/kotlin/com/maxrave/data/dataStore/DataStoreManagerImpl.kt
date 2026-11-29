@@ -1536,6 +1536,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val djStyle: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[DJ_STYLE] ?: "AUTO"
+        }
+
+    override suspend fun setDjStyle(style: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[DJ_STYLE] = style
+            }
+        }
+    }
+
     override val djSkipTransitions: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[DJ_SKIP_TRANSITIONS] ?: TRUE
@@ -1952,6 +1965,7 @@ internal class DataStoreManagerImpl(
         val CROSSFADE_SKIP_ALBUM = stringPreferencesKey("crossfade_skip_album")
         val DJ_INTENSITY = stringPreferencesKey("dj_intensity")
         val DJ_SKIP_TRANSITIONS = stringPreferencesKey("dj_skip_transitions")
+        val DJ_STYLE = stringPreferencesKey("dj_style")
         val AUTO_DOWNLOAD_LIKED_SONGS = stringPreferencesKey("auto_download_liked_songs")
         val SMART_DOWNLOADS_ENABLED = stringPreferencesKey("smart_downloads_enabled")
         val SMART_DOWNLOADS_COUNT = intPreferencesKey("smart_downloads_count")

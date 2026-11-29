@@ -4,6 +4,8 @@ import com.maxrave.data.download.IosAudioTagger
 import com.maxrave.data.download.IosHttp
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.djmix.DjDsp
+import com.maxrave.domain.mediaservice.djmix.DjStyle
+import com.maxrave.domain.mediaservice.djmix.DjStyleChooser
 import com.maxrave.domain.mediaservice.djmix.DjTrackAnalysis
 import com.maxrave.domain.mediaservice.djmix.DjTrackAnalyzer
 import com.maxrave.domain.mediaservice.djmix.DjTransitionOptions
@@ -48,7 +50,7 @@ import kotlin.time.TimeSource
 private const val TAG = "DjMix"
 
 /** Bumped when the render, its options or the file layout change: older renders are redone. */
-private const val MIX_VERSION = 2
+private const val MIX_VERSION = 3
 
 /** Sidecar of a rendered transition (`<a>__<b>.mix.json`). */
 @Serializable
@@ -72,6 +74,8 @@ internal data class DjTransitionMeta(
     val aAnalysisVersion: Int,
     val bAnalysisVersion: Int,
     val summary: String = "",
+    /** The [DjStyle] name the segment was rendered in. */
+    val style: String = "",
 ) {
     private fun ms(frames: Long): Long = frames * 1000L / sampleRate
 
@@ -151,6 +155,10 @@ internal class DjMixPipeline(
 
     @Volatile
     private var latest: DjReadyTransition? = null
+
+    /** Style of the last transition made, so the next one picks a different style. */
+    @Volatile
+    private var lastStyle: DjStyle? = null
 
     @Volatile
     var onReady: ((DjReadyTransition) -> Unit)? = null
@@ -470,7 +478,7 @@ internal class DjMixPipeline(
 
     // ===== Stage 3: the transition =====
 
-    private fun existingTransition(
+    private suspend fun existingTransition(
         a: String,
         b: String,
     ): DjReadyTransition? {
@@ -479,7 +487,10 @@ internal class DjMixPipeline(
         val meta =
             DjCache.readText(metaPath)?.let { text -> runCatching { json.decodeFromString(DjTransitionMeta.serializer(), text) }.getOrNull() }
                 ?: return null
+        // A style forced in Settings must be the one on disk; automatic choice takes any.
+        val forced = DjStyle.parse(dataStoreManager.djStyle.firstOrNull())
         if (meta.version != MIX_VERSION ||
+            (forced != null && meta.style != forced.name) ||
             meta.aAnalysisVersion != DjTrackAnalysis.VERSION ||
             meta.bAnalysisVersion != DjTrackAnalysis.VERSION ||
             meta.a != a ||
@@ -492,6 +503,7 @@ internal class DjMixPipeline(
         DjCache.touch(metaPath)
         DjCache.touch(mixPath)
         DjCache.touch(bAudio)
+        DjStyle.parse(meta.style)?.let { lastStyle = it }
         return DjReadyTransition(a, b, mixPath, bAudio, meta)
     }
 
@@ -504,7 +516,9 @@ internal class DjMixPipeline(
         val fileA = ensureSong(a) ?: return null
         val fileB = ensureSong(b) ?: return null
         val start = TimeSource.Monotonic.markNow()
-        val options = DjTransitionOptions()
+        val forced = DjStyle.parse(dataStoreManager.djStyle.firstOrNull())
+        val style = forced ?: DjStyleChooser.choose(ia, ib, lastStyle, seed = "$a>$b".hashCode())
+        val options = DjTransitionOptions(style = style)
         val plan = DjTransitionRenderer.plan(ia, ib, options)
         val sr = DjDsp.SAMPLE_RATE
         // A must have enough music before the segment, B enough after it, for a switch worth making.
@@ -546,6 +560,7 @@ internal class DjMixPipeline(
                 aAnalysisVersion = ia.version,
                 bAnalysisVersion = ib.version,
                 summary = rendered.summary,
+                style = rendered.plan.style.name,
             )
         DjCache.writeText(DjCache.mixMetaPath(a, b), json.encodeToString(DjTransitionMeta.serializer(), meta))
         Logger.i(
@@ -553,6 +568,7 @@ internal class DjMixPipeline(
             "DJ render $a→$b: ${start.elapsedNow().inWholeMilliseconds} ms, segment ${meta.mixLengthMs} ms, " +
                 "A from ${meta.aStartMs} ms, B resumes at ${meta.bResumeMs} ms; ${rendered.summary}",
         )
+        lastStyle = rendered.plan.style
         return DjReadyTransition(a, b, mixPath, fileB, meta)
     }
 

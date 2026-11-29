@@ -486,6 +486,14 @@ interface DataStoreManager {
 
     suspend fun setDjIntensity(intensity: String)
 
+    /**
+     * iOS DJ transition style: `AUTO` (default) picks one per song pair, or a `DjStyle` name
+     * (BLEND, ROLL, BREAK, ECHO, FILTER) to always use that one.
+     */
+    val djStyle: Flow<String>
+
+    suspend fun setDjStyle(style: String)
+
     /** With DJ mode on, pressing Next mixes into the next track in 2-4 s instead of cutting. On by default. */
     val djSkipTransitions: Flow<String>
 
