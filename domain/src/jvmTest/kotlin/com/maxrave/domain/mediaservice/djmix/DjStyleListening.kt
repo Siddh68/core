@@ -28,6 +28,7 @@ class DjStyleListening {
         val ia = DjTrackAnalyzer.analyze(a)
         val ib = DjTrackAnalyzer.analyze(b)
         println("A ${ia.bpm} bpm ${ia.keyName} perc ${ia.percussiveRatio}; B ${ib.bpm} bpm ${ib.keyName} perc ${ib.percussiveRatio}")
+        println("B firstSound ${ib.firstSoundSec} fullStrength ${ib.fullStrengthSec} firstBeats ${ib.beats.take(4)} beats ${ib.beats.size}")
         println("auto weights ${DjStyleChooser.weights(ia.matchTraits(), ib.matchTraits())}")
         for (style in DjStyle.entries) {
             val opts = DjTransitionOptions(style = style)

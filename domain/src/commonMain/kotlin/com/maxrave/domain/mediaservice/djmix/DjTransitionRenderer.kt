@@ -95,8 +95,8 @@ class RenderedTransition(
  * - tempos meet in the geometric middle (each bends at most 8.5 %), A gliding there over the 8
  *   beats before the mix, B playing at the common tempo through it and gliding back after; A may
  *   shift a semitone toward B's key;
- * - B's drop (the last beat of the mixed part) is placed on B's first full-strength part, and B's
- *   beat grid locks onto A's;
+ * - B enters from its first beat (at most 16 beats later, to land the drop on its first full
+ *   part), so no part of the song is skipped, and B's beat grid locks onto A's;
  * - inside the mixed part both songs are split into harmonic/percussive (median-filter HPSS) and
  *   three bands, and the chosen [DjStyle]'s schedule sets each stem's level per sample;
  * - A's last beats go into a tempo-synced ping-pong echo that may ring on past the drop;
@@ -111,6 +111,9 @@ object DjTransitionRenderer {
 
     /** Unmatched: untouched A in the segment before the blend starts. */
     private const val UNMATCHED_LEAD_SEC = 2.0
+
+    /** B may start at most this many beats past its first beat, to land the drop on its full part. */
+    private const val MAX_DROP_SHIFT_BEATS = 16
 
     /** How long A's echo may ring on into B after the drop, in beats. */
     private const val ECHO_TAIL_BEATS = 6
@@ -153,14 +156,21 @@ object DjTransitionRenderer {
         val overStart = exitT - blend * ra
         val bendStart = max(0.0, overStart - glideA)
 
-        // B's drop comes on the last beat of the mixed part: put it on B's first full-strength part.
+        // B enters from its first beat, so the listener hears it from near the start and nothing
+        // of the song is skipped. Its drop (the last beat of the mixed part) then lands where that
+        // puts it; only when B's first full-strength part is a little later, at most
+        // [MAX_DROP_SHIFT_BEATS] further on, does B start that much later so the drop hits it.
         val beatsB = b.beats
         val fs = b.firstSoundSec
         val full = b.fullStrengthSec
-        var b0 = beatsB.firstOrNull { it >= fs } ?: fs
+        var b0 = firstBeatFrom(beatsB, fs)
         if (full != null && beatsB.isNotEmpty()) {
-            val want = full - blend * rb
-            beatsB.lastOrNull { it >= b0 && it <= max(b0, want) }?.let { b0 = it }
+            val natural = b0 + blend * rb
+            val late = full - natural
+            if (late > 0 && late <= MAX_DROP_SHIFT_BEATS * beat * rb) {
+                val want = full - blend * rb
+                beatsB.lastOrNull { it >= b0 && it <= want }?.let { b0 = it }
+            }
         }
         val aStart = (bendStart * SR).roundToInt()
         val aExit = (exitT * SR).toInt()
@@ -191,6 +201,26 @@ object DjTransitionRenderer {
             bWindowFrom = bStart,
             bWindowTo = min(b.totalFrames.toInt(), bStart + (bNeedSec * SR).toInt()),
         )
+    }
+
+    /**
+     * The first beat at or after [fromSec]. The beat tracker drops weak beats at the start of a
+     * song, so a quiet intro has none even though the music is already in time; the grid is
+     * carried back from the first tracked beat at the song's own beat length (the median of its
+     * first 16 intervals) to just after [fromSec].
+     */
+    private fun firstBeatFrom(
+        beats: List<Double>,
+        fromSec: Double,
+    ): Double {
+        val first = beats.firstOrNull() ?: return fromSec
+        if (beats.size < 4) return beats.firstOrNull { it >= fromSec } ?: fromSec
+        val intervals = beats.take(17).zipWithNext { x, y -> y - x }.sorted()
+        val period = intervals[intervals.size / 2]
+        if (period <= 0.0) return beats.firstOrNull { it >= fromSec } ?: fromSec
+        if (first < fromSec) return beats.firstOrNull { it >= fromSec } ?: fromSec
+        val back = kotlin.math.floor((first - fromSec) / period)
+        return first - back * period
     }
 
     /** Render from whole decoded songs (convenience; reads only the plan's windows). */
