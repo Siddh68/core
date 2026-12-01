@@ -118,6 +118,13 @@ object DjTransitionRenderer {
     /** How long A's echo may ring on into B after the drop, in beats. */
     private const val ECHO_TAIL_BEATS = 6
 
+    /**
+     * Plain B (bit-for-bit B's own audio, unlimited) at the end of every segment, so the player can
+     * hand over to B's file well before the segment's last sample: a late hand-over then still has
+     * audio under it instead of a gap. Must stay longer than the player's hand-over lead (1.5 s).
+     */
+    const val HANDOVER_PAD_SEC = 2.0
+
     fun plan(
         a: DjTrackAnalysis,
         b: DjTrackAnalysis,
@@ -177,7 +184,7 @@ object DjTransitionRenderer {
         val bStart = (b0 * SR).toInt()
         val n = (blend * SR).toInt()
         // The mix, B's glide back, and room for A's echo ringing on after the drop.
-        val bNeedSec = (blend + (2 + ECHO_TAIL_BEATS) * beat) * rb + 8 * 60 / tb + 7.0
+        val bNeedSec = (blend + (2 + ECHO_TAIL_BEATS) * beat) * rb + 8 * 60 / tb + 7.0 + HANDOVER_PAD_SEC
         val identity = (n * style.identityAt).toInt()
         return DjTransitionPlan(
             matched = matched,
@@ -390,7 +397,15 @@ object DjTransitionRenderer {
         // A's echo has rung out.
         val splice = if (stretchB) max(identityFrom, restFrom) else restFrom
         val fade = if (stretchB) SPLICE else 0
-        val tailLen = max(splice - restFrom + fade, echoTail.frames)
+        val pad = (HANDOVER_PAD_SEC * SR).toInt()
+        val tailLen = max(splice - restFrom + fade, echoTail.frames) + pad
+        // The echo's last repeats fade out over 0.25 s instead of stopping where its buffer ends.
+        val echoFade = min(echoTail.frames, SR / 4)
+        for (j in echoTail.frames - echoFade until echoTail.frames) {
+            val w = (echoTail.frames - j).toFloat() / echoFade
+            echoTail.left[j] *= w
+            echoTail.right[j] *= w
+        }
         val total = overW + n + tailLen
         val outL = FloatArray(total)
         val outR = FloatArray(total)
@@ -430,7 +445,7 @@ object DjTransitionRenderer {
                 outR[i] *= g
             }
         }
-        if (options.limiter) limit(out, 0.98f)
+        if (options.limiter) limit(out, 0.98f, upTo = total - pad)
 
         val how =
             if (plan.matched) {
@@ -724,9 +739,10 @@ object DjTransitionRenderer {
     private fun limit(
         pcm: StereoPcm,
         ceiling: Float,
+        upTo: Int = pcm.frames,
     ) {
         if (DjDsp.peak(pcm) <= ceiling) return
-        val n = pcm.frames
+        val n = min(upTo, pcm.frames)
         val look = SR / 200
         val need = FloatArray(n) { i -> min(1f, ceiling / max(1e-9f, max(abs(pcm.left[i]), abs(pcm.right[i])))) }
         // Minimum over the look-ahead window, then attack over it and release afterwards.
@@ -747,6 +763,14 @@ object DjTransitionRenderer {
             g = min(g, need[i])
             pcm.left[i] *= g
             pcm.right[i] *= g
+        }
+        // Past [upTo] the audio must stay B's own: any reduction still in force eases back to
+        // exactly 1 over 0.3 s instead of jumping.
+        val ease = min(pcm.frames - n, (0.3 * SR).toInt())
+        for (j in 0 until ease) {
+            val gj = g + (1 - g) * (j + 1).toFloat() / ease
+            pcm.left[n + j] *= gj
+            pcm.right[n + j] *= gj
         }
     }
 

@@ -2516,7 +2516,7 @@ class AvPlayerAdapter(
     }
 
     /** Where B's handle waits: just before its resume point, so it overlaps the segment's end. */
-    private fun djBStartMs(meta: com.maxrave.data.mediaservice.dj.DjTransitionMeta): Long = (meta.bResumeMs - DJ_OVERLAP_MS).coerceAtLeast(0L)
+    private fun djBStartMs(meta: com.maxrave.data.mediaservice.dj.DjTransitionMeta): Long = (meta.bResumeMs - DJ_HANDOVER_LEAD_MS).coerceAtLeast(0L)
 
     private fun djSpeed(): Float = internalPlaybackSpeed.coerceAtLeast(0.25f)
 
@@ -2609,7 +2609,9 @@ class AvPlayerAdapter(
         engine.pause(d.aHandle)
         Logger.i(TAG, "DJ switch ${d.ready.a}→${d.ready.b}: joined at A ${meta.aStartMs} ms, measured offset $joinError ms")
 
-        val switchAt = meta.mixLengthMs - DJ_OVERLAP_MS
+        // The segment ends with plain B (DjTransitionRenderer.HANDOVER_PAD_SEC): hand over well
+        // before its end, so a late crossfade still has the segment's audio under it.
+        val switchAt = meta.mixLengthMs - DJ_HANDOVER_LEAD_MS
         while (true) {
             if (dj !== d) return
             if (internalState != InternalState.PLAYING || !internalPlayWhenReady) {
@@ -3872,6 +3874,9 @@ class AvPlayerAdapter(
 
         /** DJ: overlap of identical audio at each end of the segment (A→segment, segment→B). */
         private const val DJ_OVERLAP_MS = 50L
+
+        /** DJ: how long before the segment's end B takes over (inside its plain-B pad). */
+        private const val DJ_HANDOVER_LEAD_MS = 1_500L
 
         /** DJ: how long before a join the engine is asked for the synced start (it prerolls first). */
         private const val DJ_SYNC_LEAD_MS = 1_500L

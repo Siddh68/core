@@ -56,6 +56,15 @@ class DjStyleListening {
                     rr[pre + r.pcm.frames + i] = b.right[j]
                 }
             }
+            // The hand-over pad must be B's own audio, sample for sample (after the limiter's ease).
+            val padFrames = (DjTransitionRenderer.HANDOVER_PAD_SEC * sr).toInt()
+            var maxDiff = 0f
+            for (j in (0.4 * sr).toInt() until padFrames) {
+                val seg = r.pcm.frames - padFrames + j
+                val src = r.bResumeFrame - padFrames + j
+                maxDiff = maxOf(maxDiff, kotlin.math.abs(r.pcm.left[seg] - b.left[src]), kotlin.math.abs(r.pcm.right[seg] - b.right[src]))
+            }
+            println("$style: hand-over pad max difference from B = $maxDiff")
             val mixAt = (pre + r.blendStart).toDouble() / sr
             val dropAt = mixAt + r.blendLength.toDouble() / sr
             println("$style: mix from ${fmt(mixAt)} s, drop at ${fmt(dropAt)} s, segment ${fmt(r.pcm.frames.toDouble() / sr)} s; ${r.summary}")

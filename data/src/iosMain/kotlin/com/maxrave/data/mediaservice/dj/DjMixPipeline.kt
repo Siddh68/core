@@ -50,7 +50,7 @@ import kotlin.time.TimeSource
 private const val TAG = "DjMix"
 
 /** Bumped when the render, its options or the file layout change: older renders are redone. */
-private const val MIX_VERSION = 4
+private const val MIX_VERSION = 5
 
 /** Sidecar of a rendered transition (`<a>__<b>.mix.json`). */
 @Serializable
