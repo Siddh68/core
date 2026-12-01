@@ -374,6 +374,42 @@ class AvPlayerAdapter(
     private var smartFor: GenericMediaItem? = null
     private var smartDecided = false
 
+    // ===== Learning (DjTaste) =====
+
+    /** The DJ transition that just ended on B, until B is kept (45 s) or skipped (30 s). */
+    private var tastePending: Triple<com.maxrave.domain.mediaservice.djmix.DjStyle, String, kotlin.time.TimeMark>? = null
+
+    /** The track last announced, so a natural (AUTO) advance can credit the one that finished. */
+    private var tasteLastId: String? = null
+
+    private fun tasteOnTransition(
+        item: GenericMediaItem,
+        reason: Int,
+    ) {
+        val prev = tasteLastId
+        if (reason == PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO && prev != null && prev != item.mediaId) {
+            com.maxrave.data.mediaservice.dj.DjTasteStore.update("finished $prev") { finished(prev) }
+        }
+        tasteLastId = item.mediaId
+    }
+
+    /** Next pressed: a skip right after a DJ transition counts against its style; any early skip against the song. */
+    private fun tasteOnSkip() {
+        val current = playlist.getOrNull(localCurrentMediaItemIndex) ?: return
+        val pending = tastePending
+        tastePending = null
+        if (pending != null && pending.second == current.mediaId && pending.third.elapsedNow().inWholeSeconds < 30) {
+            com.maxrave.data.mediaservice.dj.DjTasteStore.update("DJ ${pending.first} skipped into ${pending.second}") {
+                transitionSkipped(pending.first, pending.second)
+            }
+            return
+        }
+        val handle = currentPlayer
+        if (handle != NO_HANDLE && effectivePositionMs(handle) < 30_000L) {
+            com.maxrave.data.mediaservice.dj.DjTasteStore.update("skipped ${current.mediaId} early") { skippedEarly(current.mediaId) }
+        }
+    }
+
     private var sentPositionOffset = 0L
 
     // Retry system - mirrors Android CrossfadeExoPlayerAdapter retry logic
@@ -743,6 +779,7 @@ class AvPlayerAdapter(
 
     override fun seekToNext() {
         coroutineScope.launch {
+            tasteOnSkip()
             // During crossfade A→A+1, "next" commits A+1 as current (the UI already shows A+1)
             // and then advances to A+2. Outside a crossfade it advances normally. hasNextMediaItem()
             // is evaluated AFTER the commit so it is relative to A+1, not A.
@@ -1631,6 +1668,7 @@ class AvPlayerAdapter(
 
                     // Notify media item transition (fire-and-forget to avoid
                     // blocking the serial context with runBlocking inside handler)
+                    tasteLastId = mediaItem.mediaId
                     notifyListeners {
                         onMediaItemTransition(
                             mediaItem,
@@ -1886,6 +1924,10 @@ class AvPlayerAdapter(
             Logger.d(TAG, "handleTrackEndInternal: crossfade in progress, ignoring track end")
             return
         }
+        // A track that ran to its end counts as kept (DjTaste).
+        playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId?.let { id ->
+            com.maxrave.data.mediaservice.dj.DjTasteStore.update("finished $id") { finished(id) }
+        }
         // A track that ends while a DJ switch is armed never reached the join: plain fallback.
         abortDjInternal("track ended before the join")
 
@@ -2004,6 +2046,7 @@ class AvPlayerAdapter(
                     // syncSystemIntegration) moves to the incoming track as the fade starts.
                     localCurrentMediaItemIndex = nextIndex
                     unpinCurrent()
+                    tasteOnTransition(nextMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
                     notifyListeners {
                         onMediaItemTransition(
                             nextMediaItem,
@@ -2400,7 +2443,13 @@ class AvPlayerAdapter(
             return
         }
         val analyses = window.map { smartAnalyses[it.mediaId] }
-        val choice = DjMatch.choose(currentAnalysis.matchTraits(), analyses.map { it?.matchTraits() })
+        val taste = com.maxrave.data.mediaservice.dj.DjTasteStore.taste
+        val choice =
+            DjMatch.choose(
+                currentAnalysis.matchTraits(),
+                analyses.map { it?.matchTraits() },
+                bonus = window.map { taste.songBonus(it.mediaId) },
+            )
         fun fmt(x: Double?) = x?.let { ((it * 100).roundToInt() / 100.0).toString() } ?: "-"
         val list =
             window.indices.joinToString(" ") { i ->
@@ -2677,6 +2726,7 @@ class AvPlayerAdapter(
         djView?.identityPassed = true
         localCurrentMediaItemIndex = index
         unpinCurrent()
+        tasteOnTransition(d.toItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
         notifyListeners {
             onMediaItemTransition(d.toItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
         }
@@ -2764,6 +2814,21 @@ class AvPlayerAdapter(
             "DJ done ${d.ready.a}→${d.ready.b}: on ${if (toB) "B" else "A"} at ${engine.positionMs(kept)} ms" +
                 if (toB && d.finishing) " (resume point ${meta.bResumeMs} ms)" else " (committed early)",
         )
+        if (toB) {
+            com.maxrave.domain.mediaservice.djmix.DjStyle.parse(meta.style)?.let { style ->
+                val pending = Triple(style, d.ready.b, kotlin.time.TimeSource.Monotonic.markNow())
+                tastePending = pending
+                coroutineScope.launch {
+                    delay(45_000L)
+                    if (tastePending === pending && playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId == pending.second) {
+                        tastePending = null
+                        com.maxrave.data.mediaservice.dj.DjTasteStore.update("DJ $style kept into ${pending.second}") {
+                            transitionKept(style, pending.second)
+                        }
+                    }
+                }
+            }
+        }
         startPositionUpdates()
         triggerPrecachingInternal()
         // B→C may already be ready (it was prepared while the segment played).
@@ -3792,6 +3857,7 @@ class AvPlayerAdapter(
     // Last in the class body on purpose: the launches below may start running on another thread
     // before the constructor returns, so every field they touch must already be initialised.
     init {
+        com.maxrave.data.mediaservice.dj.DjTasteStore.init(dataStoreManager)
         engine.setListener(engineListener)
 
         // Load crossfade settings. DJ mode = pre-rendered transitions (docs/ios-player-bridge.md §7).
@@ -3820,6 +3886,14 @@ class AvPlayerAdapter(
             dataStoreManager.crossfadeDjMode.collect { enabled ->
                 djModeEnabled = (enabled == DataStoreManager.TRUE)
                 Logger.d(TAG, "DJ transitions enabled: $djModeEnabled")
+            }
+        }
+
+        coroutineScope.launch {
+            // 8D path settings from the live config (signed file from GitHub), or the defaults.
+            dataStoreManager.getString(com.maxrave.domain.live.LiveConfig.STORE_KEY).collect { text ->
+                val e = com.maxrave.domain.live.LiveConfig.decode(text)?.dj?.eightD
+                engine.setSpatialParams(e?.period ?: 8.0, e?.elevationPeriod ?: 11.0, e?.elevationRange ?: 50.0)
             }
         }
 

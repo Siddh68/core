@@ -3,7 +3,10 @@ package com.maxrave.data.mediaservice.dj
 import com.maxrave.data.download.IosAudioTagger
 import com.maxrave.data.download.IosHttp
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.live.LiveConfig
 import com.maxrave.domain.mediaservice.djmix.DjDsp
+import com.maxrave.domain.mediaservice.djmix.DjMatch
+import com.maxrave.domain.mediaservice.djmix.matchTraits
 import com.maxrave.domain.mediaservice.djmix.DjStyle
 import com.maxrave.domain.mediaservice.djmix.DjStyleChooser
 import com.maxrave.domain.mediaservice.djmix.DjTrackAnalysis
@@ -517,8 +520,38 @@ internal class DjMixPipeline(
         val fileB = ensureSong(b) ?: return null
         val start = TimeSource.Monotonic.markNow()
         val forced = DjStyle.parse(dataStoreManager.djStyle.firstOrNull())
-        val style = forced ?: DjStyleChooser.choose(ia, ib, lastStyle, seed = "$a>$b".hashCode())
-        val options = DjTransitionOptions(style = style)
+        val live = LiveConfig.decode(dataStoreManager.getString(LiveConfig.STORE_KEY).firstOrNull())?.dj
+        val seed = "$a>$b".hashCode()
+        val style =
+            forced ?: DjStyleChooser.choose(
+                ia,
+                ib,
+                lastStyle,
+                seed = seed,
+                taste = DjTasteStore.taste,
+                remoteWeights = live?.styleWeights.orEmpty(),
+            )
+        // Styles published as data (live config) join the automatic pick, by weight, for pairs
+        // that can be beat-matched; a style forced in Settings always wins.
+        val recipe =
+            if (forced != null) {
+                null
+            } else {
+                val recipes = live?.recipes.orEmpty().filter { it.weight > 0 }
+                if (recipes.isEmpty() || DjMatch.tempoBend(ia.bpm, ib.bpm) > DjTransitionOptions().maxBend) {
+                    null
+                } else {
+                    val builtin = DjStyleChooser.weights(ia.matchTraits(), ib.matchTraits()).values.sum()
+                    var r = kotlin.random.Random(seed + 1).nextDouble() * (builtin + recipes.sumOf { it.weight })
+                    if (r < builtin) {
+                        null
+                    } else {
+                        r -= builtin
+                        recipes.firstOrNull { r -= it.weight; r < 0 } ?: recipes.last()
+                    }
+                }
+            }
+        val options = DjTransitionOptions(style = style, recipe = recipe)
         val plan = DjTransitionRenderer.plan(ia, ib, options)
         val sr = DjDsp.SAMPLE_RATE
         // A must have enough music before the segment, B enough after it, for a switch worth making.
@@ -560,7 +593,7 @@ internal class DjMixPipeline(
                 aAnalysisVersion = ia.version,
                 bAnalysisVersion = ib.version,
                 summary = rendered.summary,
-                style = rendered.plan.style.name,
+                style = rendered.plan.recipe?.let { "R:${it.name}" } ?: rendered.plan.style.name,
             )
         DjCache.writeText(DjCache.mixMetaPath(a, b), json.encodeToString(DjTransitionMeta.serializer(), meta))
         Logger.i(
@@ -568,7 +601,7 @@ internal class DjMixPipeline(
             "DJ render $a→$b: ${start.elapsedNow().inWholeMilliseconds} ms, segment ${meta.mixLengthMs} ms, " +
                 "A from ${meta.aStartMs} ms, B resumes at ${meta.bResumeMs} ms; ${rendered.summary}",
         )
-        lastStyle = rendered.plan.style
+        if (rendered.plan.recipe == null) lastStyle = rendered.plan.style
         return DjReadyTransition(a, b, mixPath, fileB, meta)
     }
 

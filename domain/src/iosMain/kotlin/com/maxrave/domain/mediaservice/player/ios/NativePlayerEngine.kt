@@ -118,6 +118,16 @@ interface NativePlayerEngine {
      */
     fun setSpatialAudio(enabled: Boolean)
 
+    /**
+     * The 8D path: seconds per turn around the head, seconds per rise-and-dip, and the highest
+     * elevation in degrees. Values out of range are clamped by the engine. Any thread.
+     */
+    fun setSpatialParams(
+        period: Double,
+        elevationPeriod: Double,
+        elevationRange: Double,
+    )
+
     /** One listener; a second call replaces the first. Events arrive on the main thread. */
     fun setListener(listener: NativePlayerEngineListener)
 

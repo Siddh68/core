@@ -30,8 +30,15 @@ class DjStyleListening {
         println("A ${ia.bpm} bpm ${ia.keyName} perc ${ia.percussiveRatio}; B ${ib.bpm} bpm ${ib.keyName} perc ${ib.percussiveRatio}")
         println("B firstSound ${ib.firstSoundSec} fullStrength ${ib.fullStrengthSec} firstBeats ${ib.beats.take(4)} beats ${ib.beats.size}")
         println("auto weights ${DjStyleChooser.weights(ia.matchTraits(), ib.matchTraits())}")
-        for (style in DjStyle.entries) {
-            val opts = DjTransitionOptions(style = style)
+        val recipe =
+            com.maxrave.domain.live.LiveConfig.decode(
+                """{"dj":{"recipes":[{"name":"sweep-swap","beats":16,
+                  "a":{"lowH":[[0,1],[12,1],[12.5,0]],"lowP":[[0,1],[12,1],[12.5,0]],"midH":[[0,1],[16,0]],"midP":[[0,1],[16,0]],"highH":[[0,1],[8,0.3],[16,0]],"highP":[[0,1],[8,0.3],[16,0]]},
+                  "b":{"highH":[[0,0],[4,0.9]],"highP":[[0,0],[4,0.9]],"midH":[[8,0],[16,0.8]],"midP":[[8,0],[16,0.8]]},
+                  "echo":{"from":15,"to":16,"level":0.7}}]}}""",
+            )!!.dj!!.recipes.single()
+        for ((style, rec) in DjStyle.entries.map { it to null } + listOf(DjStyle.BLEND to recipe)) {
+            val opts = DjTransitionOptions(style = style, recipe = rec)
             val plan = DjTransitionRenderer.plan(ia, ib, opts)
             val r = DjTransitionRenderer.render(plan, a.slice(plan.aWindowFrom, plan.aWindowTo), b.slice(plan.bWindowFrom, plan.bWindowTo), ia, ib, opts)
             val pre = 20 * sr
@@ -64,11 +71,12 @@ class DjStyleListening {
                 val src = r.bResumeFrame - padFrames + j
                 maxDiff = maxOf(maxDiff, kotlin.math.abs(r.pcm.left[seg] - b.left[src]), kotlin.math.abs(r.pcm.right[seg] - b.right[src]))
             }
-            println("$style: hand-over pad max difference from B = $maxDiff")
+            val label = rec?.let { "recipe ${it.name}" } ?: style.name
+            println("$label: hand-over pad max difference from B = $maxDiff")
             val mixAt = (pre + r.blendStart).toDouble() / sr
             val dropAt = mixAt + r.blendLength.toDouble() / sr
-            println("$style: mix from ${fmt(mixAt)} s, drop at ${fmt(dropAt)} s, segment ${fmt(r.pcm.frames.toDouble() / sr)} s; ${r.summary}")
-            writeWav(File(out, "kotlin-${style.name.lowercase()}.wav"), StereoPcm(l, rr))
+            println("$label: mix from ${fmt(mixAt)} s, drop at ${fmt(dropAt)} s, segment ${fmt(r.pcm.frames.toDouble() / sr)} s; ${r.summary}")
+            writeWav(File(out, "kotlin-${label.lowercase().replace(' ', '-')}.wav"), StereoPcm(l, rr))
         }
     }
 

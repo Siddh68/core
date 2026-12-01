@@ -1211,9 +1211,11 @@ class IosMediaPlayerHandlerImpl(
                 if (id.contains("Video")) {
                     id = id.removePrefix("Video")
                 }
+                val nowLiked = !(controlState.first().isLiked)
+                com.maxrave.data.mediaservice.dj.DjTasteStore.update("${if (nowLiked) "liked" else "unliked"} $id") { liked(id, nowLiked) }
                 songRepository.updateLikeStatus(
                     id,
-                    if (!(controlState.first().isLiked)) 1 else 0,
+                    if (nowLiked) 1 else 0,
                 )
                 delay(200)
             }

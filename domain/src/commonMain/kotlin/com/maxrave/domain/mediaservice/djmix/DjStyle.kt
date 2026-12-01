@@ -56,7 +56,9 @@ object DjStyleChooser {
         previous: DjStyle?,
         seed: Int,
         options: DjTransitionOptions = DjTransitionOptions(),
-    ): DjStyle = choose(a.matchTraits(), b.matchTraits(), previous, seed, options)
+        taste: DjTaste? = null,
+        remoteWeights: Map<String, Double> = emptyMap(),
+    ): DjStyle = choose(a.matchTraits(), b.matchTraits(), previous, seed, options, taste, remoteWeights)
 
     fun choose(
         a: DjMatchTraits,
@@ -64,8 +66,15 @@ object DjStyleChooser {
         previous: DjStyle?,
         seed: Int,
         options: DjTransitionOptions = DjTransitionOptions(),
+        taste: DjTaste? = null,
+        /** Per style name, from the live config: lets a published file favour or retire a style. */
+        remoteWeights: Map<String, Double> = emptyMap(),
     ): DjStyle {
-        val w = weights(a, b, options)
+        // What the listener kept or skipped before tilts the odds (DjTaste), then the live config.
+        val w =
+            weights(a, b, options).mapValues { (style, weight) ->
+                weight * (taste?.styleBias(style) ?: 1.0) * (remoteWeights[style.name]?.coerceIn(0.0, 5.0) ?: 1.0)
+            }.filterValues { it > 0.0 }.ifEmpty { mapOf(DjStyle.ECHO to 1.0) }
         if (w.size == 1) return w.keys.first()
         val pool = w.filterKeys { it != previous }.ifEmpty { w }
         val total = pool.values.sum()

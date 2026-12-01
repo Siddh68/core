@@ -31,6 +31,8 @@ data class DjTransitionOptions(
     val skipAtSec: Double? = null,
     /** Which transition to play; tempos too far apart always get [DjStyle.ECHO]. */
     val style: DjStyle = DjStyle.BLEND,
+    /** A style published as data (live config); used instead of [style] when the tempos match. */
+    val recipe: com.maxrave.domain.live.DjRecipeSpec? = null,
     /** Override of the style's own length in beats at the common tempo (tests). */
     val blendBeats: Int? = null,
     /** Largest tempo bend per song (djmix3.MAX_BEND). */
@@ -46,6 +48,8 @@ data class DjTransitionOptions(
 data class DjTransitionPlan(
     val matched: Boolean,
     val style: DjStyle,
+    /** Set when a live-config recipe drives the mixed part instead of [style]. */
+    val recipe: com.maxrave.domain.live.DjRecipeSpec? = null,
     val tempoA: Double,
     /** B's tempo folded by half/double toward A's. */
     val tempoB: Double,
@@ -142,9 +146,10 @@ object DjTransitionRenderer {
             common = ta
         }
         val style = if (matched) options.style else DjStyle.ECHO
+        val recipe = options.recipe?.takeIf { matched }
         val semis = if (matched && options.keyShift) KeyDetector.keyShift(a.keyTonic, a.keyMinor, b.keyTonic, b.keyMinor) else 0
         val beat = 60 / common
-        val blendBeats = options.blendBeats ?: style.beats
+        val blendBeats = options.blendBeats ?: recipe?.beats?.coerceIn(8, 64) ?: style.beats
         val blend = blendBeats * beat
         // Untouched A before the mix: A's 8-beat tempo glide, or a short lead-in when unmatched.
         val glideA = if (matched) 8 * 60 / ta else UNMATCHED_LEAD_SEC
@@ -185,10 +190,11 @@ object DjTransitionRenderer {
         val n = (blend * SR).toInt()
         // The mix, B's glide back, and room for A's echo ringing on after the drop.
         val bNeedSec = (blend + (2 + ECHO_TAIL_BEATS) * beat) * rb + 8 * 60 / tb + 7.0 + HANDOVER_PAD_SEC
-        val identity = (n * style.identityAt).toInt()
+        val identity = (n * (recipe?.identityAt?.coerceIn(0.3, 1.0) ?: style.identityAt)).toInt()
         return DjTransitionPlan(
             matched = matched,
             style = style,
+            recipe = recipe,
             tempoA = ta,
             tempoB = tb,
             commonTempo = common,
@@ -449,7 +455,7 @@ object DjTransitionRenderer {
 
         val how =
             if (plan.matched) {
-                "${plan.style}; both meet at ${fmt(plan.commonTempo)} bpm (A x${fmt(plan.rateA, 3)}, B x${fmt(plan.rateB, 3)})"
+                "${plan.recipe?.let { "recipe ${it.name}" } ?: plan.style}; both meet at ${fmt(plan.commonTempo)} bpm (A x${fmt(plan.rateA, 3)}, B x${fmt(plan.rateB, 3)})"
             } else {
                 "${plan.style}; tempo gap too big to beat-match"
             }
@@ -523,7 +529,46 @@ object DjTransitionRenderer {
         var feedback = 0.5
         var taps = 6
 
-        when (plan.style) {
+        val recipe = plan.recipe
+        if (recipe != null) {
+            fun keyframes(k: List<List<Double>>?): FloatArray? {
+                val pts = k?.mapNotNull { p -> if (p.size >= 2) p[0] to p[1].coerceIn(0.0, 1.5) else null }?.sortedBy { it.first } ?: return null
+                if (pts.isEmpty()) return null
+                return curve { x ->
+                    when {
+                        x <= pts.first().first -> pts.first().second
+                        x >= pts.last().first -> pts.last().second
+                        else -> {
+                            val i = pts.indexOfLast { it.first <= x }
+                            val (x0, v0) = pts[i]
+                            val (x1, v1) = pts[i + 1]
+                            v0 + (v1 - v0) * s(x, x0, x1)
+                        }
+                    }
+                }
+            }
+            fun apply(
+                g: StemGains,
+                st: com.maxrave.domain.live.DjRecipeSpec.Stems,
+            ) {
+                g.lowH = keyframes(st.lowH); g.lowP = keyframes(st.lowP)
+                g.midH = keyframes(st.midH); g.midP = keyframes(st.midP)
+                g.highH = keyframes(st.highH); g.highP = keyframes(st.highP)
+            }
+            apply(ga, recipe.a)
+            apply(gb, recipe.b)
+            // Whatever the recipe says, A is gone by the drop (B carries on alone after it).
+            val aOut = curve { x -> 1 - s(x, last - 0.25, last) }
+            for (arr in listOfNotNull(ga.lowH, ga.lowP, ga.midH, ga.midP, ga.highH, ga.highP)) {
+                for (i in arr.indices) arr[i] *= aOut[i]
+            }
+            recipe.rollAt?.let { at -> if (at >= 0 && at + 8 <= last) aSource = rolled(a, beatS, at) }
+            val e = recipe.echo
+            send = if (e != null) box(e.from, e.to, e.level.coerceIn(0.0, 1.0)) else FloatArray(m)
+            feedback = e?.feedback?.coerceIn(0.0, 0.7) ?: 0.5
+            taps = e?.taps?.coerceIn(1, 10) ?: 6
+            sendHarmonicOnly = e?.melodyOnly == true
+        } else when (plan.style) {
             DjStyle.BLEND -> {
                 // B in without its bass over 16 beats, clearly audible; bass swap on beat 16;
                 // A's mids leave over beats 16-32 and its highs over 24-32; A's last beat echoes.

@@ -164,8 +164,13 @@ object DjMatch {
         candidates: List<DjMatchTraits?>,
         minMargin: Double = MIN_MARGIN,
         options: DjTransitionOptions = DjTransitionOptions(),
+        /** Per candidate: what the listener's habits add to its score (DjTaste.songBonus). */
+        bonus: List<Double> = emptyList(),
     ): DjNextChoice {
-        val scores = candidates.map { c -> c?.let { score(current, it, options) } }
+        val scores =
+            candidates.mapIndexed { i, c ->
+                c?.let { s -> score(current, s, options).let { it.copy(total = it.total + (bonus.getOrNull(i) ?: 0.0)) } }
+            }
         var best = -1
         for (i in scores.indices) {
             val s = scores[i] ?: continue
