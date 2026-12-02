@@ -42,11 +42,11 @@ class AiService(
     private val openAI: OpenAI by lazy {
         when (aiHost) {
             AIHost.GEMINI -> {
-                OpenAI(host = Gemini, token = apiKey, timeout = REQUEST_TIMEOUT)
+                OpenAI(OpenAIConfig(token = apiKey, timeout = REQUEST_TIMEOUT, host = Gemini, engine = aiHttpEngine()))
             }
 
             AIHost.OPENAI -> {
-                OpenAI(token = apiKey, timeout = REQUEST_TIMEOUT)
+                OpenAI(OpenAIConfig(token = apiKey, timeout = REQUEST_TIMEOUT, engine = aiHttpEngine()))
             }
 
             AIHost.CUSTOM_OPENAI -> {
@@ -57,6 +57,7 @@ class AiService(
                         timeout = REQUEST_TIMEOUT,
                         host = OpenAIHost(baseUrl = baseUrl),
                         headers = customHeaders ?: emptyMap(),
+                        engine = aiHttpEngine(),
                     )
                 OpenAI(config)
             }

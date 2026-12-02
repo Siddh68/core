@@ -229,7 +229,7 @@ internal class StreamRepositoryImpl(
                     var tidalBpm: Int? = null
                     var tidalMusicKey: String? = null
                     var tidalKeyScale: String? = null
-                    if (!isVideo && durationSecond != null && data.third == MediaType.Song) {
+                    if (!isVideo && durationSecond != null && data.third == MediaType.Song && !TidalBackoff.paused()) {
                         val title = response.videoDetails?.title ?: ""
                         val author = response.videoDetails?.author ?: ""
                         val q =
@@ -253,7 +253,14 @@ internal class StreamRepositoryImpl(
                                 tidalMusicKey = metadata.musicKey
                                 tidalKeyScale = metadata.keyScale
                             }.onFailure {
-                                Logger.e("Stream", "Tidal metadata error: ${it.message}", it)
+                                // Tidal rate-limits its public search (429): back off instead of
+                                // asking again for every song. The tags are only a display extra.
+                                val message = it.message.orEmpty()
+                                if ("429" in message || "Too Many" in message) {
+                                    if (TidalBackoff.pause()) Logger.w("Stream", "Tidal metadata rate-limited, paused for 30 min")
+                                } else {
+                                    Logger.w("Stream", "Tidal metadata unavailable: ${message.lineSequence().firstOrNull()}")
+                                }
                             }
                     }
                     insertNewFormat(
@@ -342,7 +349,12 @@ internal class StreamRepositoryImpl(
                     }
                 }.onFailure {
                     it.printStackTrace()
-                    Logger.e("Stream", "Error: ${it.message}")
+                    // A cancelled resolve (the listener skipped on) is not a failure.
+                    if (it is kotlinx.coroutines.CancellationException) {
+                        Logger.d("Stream", "Resolve cancelled for $videoId")
+                    } else {
+                        Logger.e("Stream", "Error: ${it.message}")
+                    }
                     emit(null)
                 }
         }.flowOn(Dispatchers.IO)
@@ -443,6 +455,21 @@ internal class StreamRepositoryImpl(
         }
     }
 }
+/** Pause of the Tidal metadata search after it answered "429 Too Many Requests". */
+private object TidalBackoff {
+    @kotlin.concurrent.Volatile
+    private var until: kotlin.time.TimeMark? = null
+
+    fun paused(): Boolean = until?.hasPassedNow() == false
+
+    /** Starts (or extends) the pause; true when it was not paused before. */
+    fun pause(): Boolean {
+        val was = paused()
+        until = kotlin.time.TimeSource.Monotonic.markNow() + kotlin.time.Duration.parse("30m")
+        return !was
+    }
+}
+
 /** The HLS manifest's pseudo-itag in the format list (see YouTube.newPipePlayer). */
 private const val ITAG_HLS_MANIFEST = 96
 

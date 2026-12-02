@@ -1,0 +1,6 @@
+package org.simpmusic.aiservice
+
+import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.engine.darwin.Darwin
+
+internal actual fun aiHttpEngine(): HttpClientEngine? = Darwin.create()

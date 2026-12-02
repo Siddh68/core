@@ -784,7 +784,13 @@ class IosMediaPlayerHandlerImpl(
                     }
 
                     is Resource.Error -> {
-                        Logger.e(TAG, "getSkipSegments: ${response.message}")
+                        val message = response.message.orEmpty()
+                        // SponsorBlock answers 404 when a video simply has no segments (most music).
+                        if ("404" in message) {
+                            Logger.d(TAG, "getSkipSegments: no segments for $videoId")
+                        } else {
+                            Logger.w(TAG, "getSkipSegments: ${message.lineSequence().firstOrNull()}")
+                        }
                         _skipSegments.value = null
                     }
                 }

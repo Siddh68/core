@@ -168,6 +168,9 @@ class AvPlayerAdapter(
     @Volatile
     private var internalPlayWhenReady = true
 
+    /** Songs skipped in a row because no stream could be found for them. */
+    private var unplayableStreak = 0
+
     @Volatile
     private var internalVolume = 1.0f
 
@@ -1700,10 +1703,28 @@ class AvPlayerAdapter(
                                 source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
                             }
                             if (source == null || source.url.isEmpty()) {
+                                // A third try after a short pause rides out a network blip.
+                                delay(UNPLAYABLE_RETRY_MS)
+                                source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
+                            }
+                            if (source == null || source.url.isEmpty()) {
                                 Logger.e(TAG, "Failed to extract playable URL for $videoId after retry")
+                                // Like other players: move on to the next song instead of stopping,
+                                // but stop after a few in a row (the network is likely down then).
+                                val next = if (hasNextMediaItem()) getNextMediaItemIndex(index) else -1
+                                if (shouldPlay && next >= 0 && next != index && unplayableStreak < MAX_UNPLAYABLE_SKIPS) {
+                                    unplayableStreak++
+                                    Logger.w(TAG, "Skipping unplayable $videoId to index $next ($unplayableStreak in a row)")
+                                    localCurrentMediaItemIndex = next
+                                    unpinCurrent()
+                                    loadAndPlayTrackInternal(next, 0L, true)
+                                    return@launch
+                                }
+                                unplayableStreak = 0
                                 transitionToState(InternalState.ERROR)
                                 return@launch
                             }
+                            unplayableStreak = 0
                             resolvedSource = source
                             createMediaPlayerInternal(source)
                         }
@@ -3948,6 +3969,10 @@ class AvPlayerAdapter(
 
         /** DJ: overlap of identical audio at each end of the segment (A→segment, segment→B). */
         private const val DJ_OVERLAP_MS = 50L
+
+        /** Pause before the last attempt at a song's stream, and how many unplayable songs are skipped in a row. */
+        private const val UNPLAYABLE_RETRY_MS = 2_000L
+        private const val MAX_UNPLAYABLE_SKIPS = 3
 
         /** DJ: how long before the segment's end B takes over (inside its plain-B pad). */
         private const val DJ_HANDOVER_LEAD_MS = 1_500L

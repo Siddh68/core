@@ -688,21 +688,49 @@ internal class LyricsCanvasRepositoryImpl(
     // SimpMusic Lyrics
     private val simpMusicLyricsTag = "SimpMusicLyricsRepository"
 
-    /** A 404 only means nobody has added lyrics for this song yet; anything else is a real failure. */
+    /**
+     * Until when the SimpMusic lyrics server is left alone. Its Cloudflare front answers whole
+     * regions with "403 Attention Required" (an HTML page, not the API): asking again for every
+     * song only fails again, so after one such answer the server is paused for [SIMPMUSIC_PAUSE]
+     * and the other lyrics sources carry on.
+     */
+    @kotlin.concurrent.Volatile
+    private var simpMusicPausedUntil: kotlin.time.TimeMark? = null
+
+    private fun simpMusicPaused(): Boolean = simpMusicPausedUntil?.hasPassedNow() == false
+
+    private fun isServerRefusal(error: Throwable): Boolean {
+        val code = (error as? SimpMusicLyricsApiException)?.code
+        if (code == 403 || code == 429 || (code != null && code >= 500)) return true
+        val text = error.message.orEmpty()
+        return "403 Forbidden" in text || "429" in text && "Too Many" in text || "text/html" in text
+    }
+
+    /** A 404 only means nobody has added lyrics for this song yet; a refusal pauses the server; anything else is a real failure. */
     private fun logSimpMusicLyricsFailure(
         what: String,
         error: Throwable,
     ) {
-        val message = "$what: ${error.message}"
-        if ((error as? SimpMusicLyricsApiException)?.code == 404) {
-            Logger.d(simpMusicLyricsTag, message)
-        } else {
-            Logger.e(simpMusicLyricsTag, message)
+        val message = "$what: ${error.message?.lineSequence()?.firstOrNull()}"
+        when {
+            (error as? SimpMusicLyricsApiException)?.code == 404 -> Logger.d(simpMusicLyricsTag, message)
+            isServerRefusal(error) -> {
+                if (!simpMusicPaused()) {
+                    Logger.w(simpMusicLyricsTag, "SimpMusic lyrics server refuses requests ($what), paused for $SIMPMUSIC_PAUSE")
+                }
+                simpMusicPausedUntil = kotlin.time.TimeSource.Monotonic.markNow() + SIMPMUSIC_PAUSE
+            }
+            "Already inserting" in message -> Logger.d(simpMusicLyricsTag, message)
+            else -> Logger.e(simpMusicLyricsTag, message)
         }
     }
 
     override fun getSimpMusicLyrics(videoId: String): Flow<Resource<Lyrics>> =
         flow {
+            if (simpMusicPaused()) {
+                emit(Resource.Error("SimpMusic lyrics server unavailable right now"))
+                return@flow
+            }
             simpMusicLyrics
                 .getLyrics(videoId)
                 .onSuccess { lyrics ->
@@ -742,6 +770,10 @@ internal class LyricsCanvasRepositoryImpl(
         language: String,
     ): Flow<Resource<Lyrics>> =
         flow {
+            if (simpMusicPaused()) {
+                emit(Resource.Error("SimpMusic lyrics server unavailable right now"))
+                return@flow
+            }
             simpMusicLyrics
                 .getTranslatedLyrics(videoId, language)
                 .onSuccess { lyrics ->
@@ -770,13 +802,17 @@ internal class LyricsCanvasRepositoryImpl(
         upvote: Boolean,
     ): Flow<Resource<String>> =
         flow {
+            if (simpMusicPaused()) {
+                emit(Resource.Error("SimpMusic lyrics server unavailable right now"))
+                return@flow
+            }
             simpMusicLyrics
                 .voteLyrics(lyricsId, upvote)
                 .onSuccess {
                     Logger.d(simpMusicLyricsTag, "Vote Lyrics Success: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
-                    Logger.e(simpMusicLyricsTag, "Vote Lyrics Error: ${it.message}")
+                    logSimpMusicLyricsFailure("Vote Lyrics Error", it)
                     emit(Resource.Error<String>(it.message ?: "Failed to vote lyrics"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -786,13 +822,17 @@ internal class LyricsCanvasRepositoryImpl(
         upvote: Boolean,
     ): Flow<Resource<String>> =
         flow {
+            if (simpMusicPaused()) {
+                emit(Resource.Error("SimpMusic lyrics server unavailable right now"))
+                return@flow
+            }
             simpMusicLyrics
                 .voteTranslatedLyrics(translatedLyricsId, upvote)
                 .onSuccess {
                     Logger.d(simpMusicLyricsTag, "Vote Translated Lyrics Success: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
-                    Logger.e(simpMusicLyricsTag, "Vote Translated Lyrics Error: ${it.message}")
+                    logSimpMusicLyricsFailure("Vote Translated Lyrics Error", it)
                     emit(Resource.Error<String>(it.message ?: "Failed to vote translated lyrics"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -824,6 +864,10 @@ internal class LyricsCanvasRepositoryImpl(
                 } else {
                     null
                 }
+            if (simpMusicPaused()) {
+                emit(Resource.Error("SimpMusic lyrics server unavailable right now"))
+                return@flow
+            }
             val (contributorName, contributorEmail) = dataStoreManager.contributorName.first() to dataStoreManager.contributorEmail.first()
             simpMusicLyrics
                 .insertLyrics(
@@ -844,7 +888,7 @@ internal class LyricsCanvasRepositoryImpl(
                     Logger.d(simpMusicLyricsTag, "Inserted Lyrics: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
-                    Logger.e(simpMusicLyricsTag, "Insert Lyrics Error: ${it.message}")
+                    logSimpMusicLyricsFailure("Insert Lyrics Error", it)
                     emit(Resource.Error<String>(it.message ?: "Failed to insert lyrics"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -863,6 +907,10 @@ internal class LyricsCanvasRepositoryImpl(
                 )
                 return@flow
             }
+            if (simpMusicPaused()) {
+                emit(Resource.Error("SimpMusic lyrics server unavailable right now"))
+                return@flow
+            }
             val (contributorName, contributorEmail) = dataStoreManager.contributorName.first() to dataStoreManager.contributorEmail.first()
             simpMusicLyrics
                 .insertTranslatedLyrics(
@@ -877,7 +925,7 @@ internal class LyricsCanvasRepositoryImpl(
                     Logger.d(simpMusicLyricsTag, "Inserted Translated Lyrics: $it")
                     emit(Resource.Success(it.id))
                 }.onFailure {
-                    Logger.e(simpMusicLyricsTag, "Insert Translated Lyrics Error: ${it.message}")
+                    logSimpMusicLyricsFailure("Insert Translated Lyrics Error", it)
                     emit(Resource.Error<String>(it.message ?: "Failed to insert translated lyrics"))
                 }
         }.flowOn(Dispatchers.IO)
@@ -1112,3 +1160,5 @@ private fun AMAlbumResource.hasAnimatedArtwork(): Boolean =
 private fun AMEditorialVideo.preferredRendition(): AMMotionVideo? =
     listOfNotNull(motionDetailTall, motionTallVideo3x4, motionDetailSquare, motionSquareVideo1x1)
         .firstOrNull { it.video != null }
+
+private val SIMPMUSIC_PAUSE = kotlin.time.Duration.parse("6h")
